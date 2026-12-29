@@ -12,11 +12,43 @@ from perfreporter.email_reporter import EmailReporter
 from utils import get_loki_logger
 
 
-def finish_test_report(args, response_times, test_status):
-    headers = {
+MAX_STATUS_DESCRIPTION = 500
+
+
+def _auth_headers(args):
+    return {
         'Authorization': f'bearer {args["token"]}',
         'Content-type': 'application/json'
     }
+
+
+def set_error_status(args, description) -> bool:
+    """Put the report into ERROR through the status endpoint.
+
+    This endpoint only needs the new status, so unlike ``PUT .../reports`` it
+    cannot fail because of missing metrics or missing Influx data.
+    """
+    data = {"test_status": {"status": "ERROR", "percentage": 100,
+                            "description": str(description)[:MAX_STATUS_DESCRIPTION]}}
+    url = f'{args["base_url"]}/api/v1/backend_performance/report_status/{args["project_id"]}/{args["report_id"]}'
+    try:
+        response = requests.put(url, json=data, verify=False, headers=_auth_headers(args))
+    except Exception as exc:
+        logger.error(f"Could not set ERROR status: {exc}")
+        return False
+    if not response.ok:
+        logger.error(f"Could not set ERROR status: HTTP {response.status_code} {response.text}")
+        return False
+    logger.info(f"Report status set to ERROR: {data['test_status']['description']}")
+    return True
+
+
+def report_failure(args, exc) -> bool:
+    return set_error_status(args, f"Post-processing failed: {exc}")
+
+
+def finish_test_report(args, response_times, test_status) -> bool:
+    """Store the final metrics and status. Returns True only if the backend accepted them."""
     lg_type = args["influxdb_database"].split("_")[0] if "_" in args["influxdb_database"] else args["influxdb_database"]
     data = {'build_id': args["build_id"], 'test_name': args["name"], 'lg_type': lg_type,
             'missed': int(0),
@@ -24,20 +56,21 @@ def finish_test_report(args, response_times, test_status):
             'vusers': args["users"],
             'duration': args['duration'], 'response_times': dumps(response_times)}
     url = f'{args["base_url"]}/api/v1/backend_performance/reports/{args["project_id"]}'
-    r = requests.put(url, json=data, verify=False, headers=headers)
-    logger.info(r.text)
     try:
-        if r.json()["message"] == "updated":
-            logger.info("Post processing finished")
-    except:
-        logger.error("Failed update report")
-        data = {"test_status": {"status": "ERROR", "percentage": 100, "description": "Failed update report"}}
-        url = f'{args["base_url"]}/api/v1/backend_performance/report_status/{args["project_id"]}/{args["report_id"]}'
-        response = requests.put(url, json=data, verify=False, headers=headers)
-        try:
-            logger.info(response.json()["message"])
-        except:
-            logger.info(response.text)
+        r = requests.put(url, json=data, verify=False, headers=_auth_headers(args))
+    except Exception as exc:
+        logger.error(f"Failed update report: {exc}")
+        set_error_status(args, "Failed update report")
+        return False
+    logger.info(r.text)
+    if r.ok:
+        logger.info("Post processing finished")
+        return True
+    logger.error(f"Failed update report: HTTP {r.status_code}")
+    # "Failed update report" is also what the backend uses to reset the end time.
+    set_error_status(args, "Failed update report")
+    return False
+
 
 def get_reporters(reporters_config) -> list:
     reporters = []
@@ -134,6 +167,8 @@ if __name__ == '__main__':
     logger = get_loki_logger(**args)
     data_manager = DataManager(args, s3_config, logger)
     total_checked_thresholds, performance_degradation_rate, missed_threshold_rate = 0, 0, 0
+    processing_failed = False
+    report_saved = False
     compare_baseline_summary, compare_baseline_per_request = [], []
     compare_baseline_per_request_details = []
     try:
@@ -253,7 +288,9 @@ if __name__ == '__main__':
                                "percentage": 100,
                                "description": "Quality gate passed"}
 
-        finish_test_report(args, response_times, test_status)
+        report_saved = finish_test_report(args, response_times, test_status)
+        if not report_saved:
+            processing_failed = True
 
         logger.info('Start reporting')
         args["performance_degradation_rate"] = performance_degradation_rate
@@ -272,17 +309,23 @@ if __name__ == '__main__':
     except Exception as e:
         logger.error("Failed to update report")
         logger.error(e)
-        error_status = {"status": "ERROR", "percentage": 100, "description": f"Post-processing failed: {e}"}
-        try:
-            finish_test_report(args, {}, error_status)
-        except Exception as finish_exc:
-            logger.error(f"Also failed to set error status: {finish_exc}")
+        logger.error(format_exc())
+        if report_saved:
+            # Metrics and final status are already stored; a failing notification
+            # reporter (email, Jira, ...) must not overwrite them with ERROR.
+            logger.error("Failure after the report was saved; report status is left unchanged")
+        else:
+            processing_failed = True
+            report_failure(args, e)
 
     logger.info(f"Finish main processing: {round(time() - timestamp, 2)} sec")
     
     data_manager.upload_test_results(f"/tmp/{args['build_id']}.csv")
     data_manager.upload_test_results(f"/tmp/users_{args['build_id']}.csv")
-    if not args.get('keep_influx_data'):
+    if processing_failed:
+        # Keep the raw Influx data so post-processing can be re-run for this build.
+        logger.warning("Post-processing failed: Influx test data is kept for a re-run")
+    elif not args.get('keep_influx_data'):
         data_manager.delete_test_data()
 
     logger.info(f"Total execution time for reporter: {round(time() - timestamp, 2)} sec")

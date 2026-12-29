@@ -130,11 +130,28 @@ class DataManager():
             return response_times
 
     @staticmethod
-    def get_comparison_data():
+    def get_comparison_data(path="/tmp/comparison.csv"):
+        """Read the per-request summary written by results_processor.R.
+
+        Every row must have exactly as many fields as the header.  A row with a
+        different number of fields means a free-text column (request_name) was
+        written with a comma or line break and the columns are shifted - raising here gives
+        a clear message instead of a misleading ``int()`` failure further down.
+        """
         comparison_data = []
-        with open("/tmp/comparison.csv", "r") as f:
+        with open(path, "r", newline="") as f:
             csv_reader = csv.DictReader(f)
             for row in csv_reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError(
+                        "Malformed comparison CSV %s at line %d: expected %d columns, "
+                        "got %d (request_name=%r). Request names are "
+                        "expected to be free of commas and line breaks "
+                        "(results_collector.sanitize_csv_field)." % (
+                            path, csv_reader.line_num, len(csv_reader.fieldnames or []),
+                            sum(1 for k, v in row.items() if k is not None and v is not None)
+                            + len(row.get(None) or []),
+                            row.get("request_name")))
                 comparison_data.append(row)
         return comparison_data
 
@@ -170,7 +187,7 @@ class DataManager():
         total_requests = 0
         for req in comparison_data:
             if req['method'] != "TRANSACTION":
-                total_requests += int(req["total"])
+                total_requests += _safe_int_from_csv(req["total"])
             influx_record = {
                 "measurement": "api_comparison",
                 "tags": {
@@ -185,16 +202,16 @@ class DataManager():
                 },
                 "time": datetime.datetime.utcfromtimestamp(timestamp).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 "fields": {
-                    "throughput": round(float(req["total"]) / float(self.args['duration']), 3) if float(self.args['duration']) != 0 else 0.0,
-                    "total": int(req["total"]),
-                    "ok": int(req["ok"]),
-                    "ko": int(req["ko"]),
-                    "1xx": int(req["1xx"]),
-                    "2xx": int(req["2xx"]),
-                    "3xx": int(req["3xx"]),
-                    "4xx": int(req["4xx"]),
-                    "5xx": int(req["5xx"]),
-                    "NaN": int(req["NaN"]),
+                    "throughput": round(_safe_float_from_csv(req["total"]) / float(self.args['duration']), 3) if float(self.args['duration']) != 0 else 0.0,
+                    "total": _safe_int_from_csv(req["total"]),
+                    "ok": _safe_int_from_csv(req["ok"]),
+                    "ko": _safe_int_from_csv(req["ko"]),
+                    "1xx": _safe_int_from_csv(req["1xx"]),
+                    "2xx": _safe_int_from_csv(req["2xx"]),
+                    "3xx": _safe_int_from_csv(req["3xx"]),
+                    "4xx": _safe_int_from_csv(req["4xx"]),
+                    "5xx": _safe_int_from_csv(req["5xx"]),
+                    "NaN": _safe_int_from_csv(req["NaN"]),
                     "min": _safe_float_from_csv(req["min"]),
                     "max": _safe_float_from_csv(req["max"]),
                     "mean": round(_safe_float_from_csv(req["mean"]), 2),

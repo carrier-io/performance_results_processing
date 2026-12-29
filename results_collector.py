@@ -17,6 +17,33 @@ class TestStuck(Exception):
     ...
 
 
+# results_processor.R writes its CSV outputs with write.csv(quote = FALSE), so a comma, CR or LF
+# inside a free-text column would split the value over several columns/rows and shift every
+# following column (this crashed post-processing with "invalid literal for int(): 'TRANSACTION'").
+_CSV_UNSAFE_CHARS = (',', '\r', '\n')
+_CSV_SAFE_REPLACEMENT = '_'
+
+
+def sanitize_csv_field(value):
+    """Replace characters that break the unquoted CSVs written by results_processor.R.
+
+    Values without such characters (and non-strings) are returned unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    for char in _CSV_UNSAFE_CHARS:
+        if char in value:
+            value = value.replace(char, _CSV_SAFE_REPLACEMENT)
+    return value
+
+
+def _sanitize_request_row(row):
+    return dict(row, **{
+        field: sanitize_csv_field(row[field])
+        for field in ('request_name', 'method') if field in row
+    })
+
+
 class Collector:
     def __init__(self, config: CollectorConfig | dict | None = None):
         if config:
@@ -134,6 +161,9 @@ class Collector:
         last_row = None
         file_exists = file_path.exists()
         total_rows = 0
+
+        if file_path == self.config.results_file_path:
+            data_chunk = (_sanitize_request_row(row) for row in data_chunk)
 
         if not headers:
             first_row = next(data_chunk)
